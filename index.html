@@ -182,6 +182,11 @@ let state = {
   confirmArchivia: null, showScadModal: null,
 };
 function setState(patch) { Object.assign(state, patch); render(); }
+// Aperta dalla pagina di partenza del gestionale con ?targa=XX: la ricerca parte già con quella targa (31/12/2026)
+try{
+  const _tg=(new URLSearchParams(location.search).get("targa")||"").toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,10);
+  if(_tg){ state.search=_tg; state.fp="tutti"; history.replaceState(null,"",location.pathname); }
+}catch(e){}
 
 // ── DB OPS ───────────────────────────────────────────────────────────────────
 async function load(manual=false) {
