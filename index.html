@@ -211,6 +211,7 @@ async function load(manual=false) {
   if(manual) setState({syncing:true});
   try {
     const db = await dbRead();
+    await loadProposte();
     Object.assign(state, {
       veicoli: db.veicoli||[],
       archivio: db.archivio||[],
@@ -220,7 +221,7 @@ async function load(manual=false) {
       sync: new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit",second:"2-digit"})
     });
     // During background polling, only re-render if no modal is open
-    const modalOpen = state.showLavori||state.showArchivio||state.showExport||state.confirmArchivia||state.showScadModal;
+    const modalOpen = state.showProposte||state.showLavori||state.showArchivio||state.showExport||state.confirmArchivia||state.showScadModal;
     if(manual || !modalOpen) render();
     else {
       // Just update the sync indicator silently without full re-render
@@ -1354,6 +1355,132 @@ function renderScadModal(v) {
   box.append(tt,st,scFd,alFd,btns);bg.appendChild(box);return bg;
 }
 
+
+// ── PROPOSTE DEI VENDITORI (31/12/2026) ──────────────────────────────────────
+// I venditori non modificano: propongono. Ufficio e amministrazione confermano o rifiutano.
+async function loadProposte(){
+  try{
+    const r=await _sb.from('preconsegna_proposte').select('*').order('created_at',{ascending:false}).limit(60);
+    if(r.error) throw r.error;
+    state.proposte=r.data||[];
+  }catch(e){ state.proposte=state.proposte||[]; }
+}
+function proposteInAttesa(){ return (state.proposte||[]).filter(p=>p.stato==='in_attesa'); }
+async function propostaInvia(v,testo){
+  const r=await _sb.from('preconsegna_proposte').insert({autore:state.op,veicolo_id:v?String(v.id):null,targa:v?(v.targa||null):null,veicolo:v?(v.veicolo||null):null,testo:testo});
+  if(r.error) throw r.error;
+}
+async function propostaDecidi(p,ok){
+  if(ok && p.veicolo_id){
+    const db=await dbRead();
+    const vv=(db.veicoli||[]).find(x=>String(x.id)===String(p.veicolo_id));
+    if(vv){
+      const upd={...vv,note:(vv.note?vv.note+"\n":"")+"• "+p.testo+" ("+p.autore+")",
+        log:[...(vv.log||[]),{op:state.op,a:"Proposta di "+p.autore+" confermata: "+String(p.testo).slice(0,80),t:nowTs()}]};
+      const veicoli=db.veicoli.map(x=>x.id===vv.id?upd:x);
+      await dbWrite({...db,veicoli});
+      state.veicoli=veicoli; if(state.sel&&state.sel.id===vv.id) state.sel=upd;
+    }
+  }
+  const r=await _sb.from('preconsegna_proposte').update({stato:ok?'confermata':'rifiutata',deciso_da:state.op,deciso_at:new Date().toISOString()}).eq('id',p.id).eq('stato','in_attesa');
+  if(r.error) throw r.error;
+}
+function renderProposte(app){
+  const attesa=proposteInAttesa();
+  if(!state.soloLettura && attesa.length===0 && !state.showProposte) return;
+  const btn=h("button",{style:{position:"fixed",right:"14px",bottom:"76px",zIndex:"98",background:state.soloLettura?"#1e293b":"#F59E0B",color:state.soloLettura?"#fff":"#1e293b",border:"none",borderRadius:"24px",padding:"12px 18px",fontSize:"14px",fontWeight:"800",boxShadow:"0 4px 14px rgba(0,0,0,.25)"},
+    onClick:()=>{ const v=(state.view==="dettaglio"&&state.sel)?state.sel:null; setState({showProposte:true,propVeicolo:v?String(v.id):""}); }});
+  btn.textContent=state.soloLettura?"💡 Proponi una modifica":"💡 Proposte da confermare ("+attesa.length+")";
+  app.appendChild(btn);
+  if(!state.showProposte) return;
+
+  const bg=h("div",{style:{position:"fixed",inset:"0",background:"rgba(15,23,42,.55)",zIndex:"200",display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"18px 12px",overflowY:"auto"}});
+  const box=h("div",{style:{background:"#fff",borderRadius:"14px",padding:"18px",width:"100%",maxWidth:"560px",boxShadow:"0 10px 40px rgba(0,0,0,.3)"}});
+  const tt=h("div",{style:{fontWeight:"800",fontSize:"17px",color:"#1e293b",marginBottom:"4px"}});
+  const st=h("div",{style:{color:"#64748b",fontSize:"13px",marginBottom:"14px",lineHeight:"1.4"}});
+  const chiudi=h("button",{style:{background:"#e2e8f0",color:"#1e293b",border:"none",borderRadius:"9px",padding:"10px 16px",fontSize:"14px",fontWeight:"700"},onClick:()=>setState({showProposte:false})});
+  chiudi.textContent="Chiudi";
+  const quando=p=>{ try{ return new Date(p.created_at).toLocaleString("it-IT",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}); }catch(e){ return ""; } };
+  const diChe=p=> p.veicolo_id ? ((p.targa||"senza targa")+" · "+(p.veicolo||"")) : "Veicolo nuovo o altro";
+  const riga=(p,conTasti)=>{
+    const r=h("div",{style:{border:"1.5px solid #e2e8f0",borderRadius:"10px",padding:"10px 12px",marginBottom:"8px"}});
+    const a=h("div",{style:{fontSize:"12px",color:"#64748b",marginBottom:"3px"}});
+    a.textContent=(conTasti||!state.soloLettura? p.autore+" · " : "")+quando(p)+" · "+diChe(p);
+    const t=h("div",{style:{fontSize:"14px",color:"#1e293b",whiteSpace:"pre-wrap",wordBreak:"break-word"}});t.textContent=p.testo;
+    r.append(a,t);
+    if(conTasti){
+      const tasti=h("div",{style:{display:"flex",gap:"8px",marginTop:"9px",flexWrap:"wrap",alignItems:"center"}});
+      const fai=async(ok,b)=>{ b.disabled=true; try{ await propostaDecidi(p,ok); }catch(e){ alert("Non riuscito: "+(e.message||e)); } await loadProposte(); render(); };
+      const si=h("button",{style:{background:"#16a34a",color:"#fff",border:"none",borderRadius:"8px",padding:"9px 14px",fontSize:"13px",fontWeight:"700"}});
+      si.textContent=p.veicolo_id?"✓ Conferma e aggiungi alle note":"✓ Presa in carico";
+      si.addEventListener("click",()=>fai(true,si));
+      const no=h("button",{style:{background:"#fff",color:"#dc2626",border:"1.5px solid #fca5a5",borderRadius:"8px",padding:"9px 14px",fontSize:"13px",fontWeight:"700"}});
+      no.textContent="✕ Rifiuta"; no.addEventListener("click",()=>fai(false,no));
+      tasti.append(si,no);
+      if(p.veicolo_id && state.veicoli.find(x=>String(x.id)===String(p.veicolo_id))){
+        const apri=h("button",{style:{background:"none",border:"none",color:"#2563eb",fontSize:"13px",textDecoration:"underline",padding:"4px"},
+          onClick:()=>{ const v=state.veicoli.find(x=>String(x.id)===String(p.veicolo_id)); setState({showProposte:false,view:"dettaglio",sel:v}); }});
+        apri.textContent="Apri il veicolo"; tasti.appendChild(apri);
+      }
+      r.appendChild(tasti);
+    } else {
+      const e=h("div",{style:{fontSize:"12px",fontWeight:"700",marginTop:"5px",color:p.stato==="confermata"?"#16a34a":p.stato==="rifiutata"?"#dc2626":"#d97706"}});
+      e.textContent=p.stato==="confermata"?"✓ Confermata"+(p.deciso_da?" da "+p.deciso_da:""):p.stato==="rifiutata"?"✕ Non accettata"+(p.deciso_da?" da "+p.deciso_da:""):"⏳ In attesa di conferma dell'ufficio";
+      r.appendChild(e);
+    }
+    return r;
+  };
+
+  if(state.soloLettura){
+    tt.textContent="Proponi una modifica o un'aggiunta";
+    st.textContent="Scrivi cosa va cambiato o aggiunto. L'ufficio lo vede subito e lo conferma: fino ad allora la scheda del veicolo non cambia.";
+    const lv=h("div",{style:{fontSize:"12px",fontWeight:"700",color:"#475569",marginBottom:"4px"}});lv.textContent="Per quale veicolo?";
+    const sel=h("select",{style:{width:"100%",padding:"11px",border:"1.5px solid #cbd5e1",borderRadius:"9px",fontSize:"15px",marginBottom:"12px",background:"#fff"}});
+    const o0=h("option",{value:""});o0.textContent="— Veicolo nuovo o altro —";sel.appendChild(o0);
+    state.veicoli.slice().sort((a,b)=>String(a.veicolo||"").localeCompare(String(b.veicolo||""))).forEach(v=>{
+      const o=h("option",{value:String(v.id)});o.textContent=(v.veicolo||"")+" · "+(v.targa||"senza targa");sel.appendChild(o);
+    });
+    sel.value=state.propVeicolo||"";
+    sel.addEventListener("change",()=>{ state.propVeicolo=sel.value; });
+    const lt=h("div",{style:{fontSize:"12px",fontWeight:"700",color:"#475569",marginBottom:"4px"}});lt.textContent="Cosa proponi?";
+    const ta=h("textarea",{style:{width:"100%",minHeight:"110px",padding:"11px",border:"1.5px solid #cbd5e1",borderRadius:"9px",fontSize:"15px",resize:"vertical",marginBottom:"6px"}});
+    ta.placeholder="Esempio: il cliente vuole anche il gancio traino e i tappetini in gomma";
+    ta.value=state.propTesto||""; ta.addEventListener("input",()=>{ state.propTesto=ta.value; });
+    const msg=h("div",{style:{fontSize:"13px",minHeight:"18px",marginBottom:"8px",color:"#dc2626"}});
+    const invia=h("button",{style:{background:"#F59E0B",color:"#1e293b",border:"none",borderRadius:"9px",padding:"12px 20px",fontSize:"15px",fontWeight:"800",marginRight:"8px"}});
+    invia.textContent="Manda all'ufficio";
+    invia.addEventListener("click",async()=>{
+      const testo=(ta.value||"").trim();
+      if(testo.length<3){ msg.textContent="Scrivi cosa proponi."; return; }
+      invia.disabled=true; msg.style.color="#475569"; msg.textContent="Invio…";
+      try{
+        const v=state.veicoli.find(x=>String(x.id)===String(sel.value))||null;
+        await propostaInvia(v,testo);
+        state.propTesto=""; await loadProposte(); state.propOk="Proposta mandata all'ufficio."; render();
+      }catch(e){ invia.disabled=false; msg.style.color="#dc2626"; msg.textContent="Non mandata: "+(e.message||e); }
+    });
+    box.append(tt,st,lv,sel,lt,ta,msg,invia,chiudi);
+    if(state.propOk){ const ok=h("div",{style:{color:"#16a34a",fontWeight:"700",fontSize:"14px",marginTop:"12px"}});ok.textContent="✓ "+state.propOk;box.appendChild(ok);state.propOk=""; }
+    const mie=(state.proposte||[]).slice(0,10);
+    if(mie.length){
+      const hm=h("div",{style:{fontWeight:"800",fontSize:"13px",color:"#475569",margin:"18px 0 8px"}});hm.textContent="Le tue ultime proposte";
+      box.appendChild(hm); mie.forEach(p=>box.appendChild(riga(p,false)));
+    }
+  } else {
+    tt.textContent="Proposte dei venditori";
+    st.textContent=attesa.length?"Conferma: il testo viene aggiunto alle note del veicolo, con il nome di chi l'ha proposto. Rifiuta: non cambia nulla. In tutti e due i casi il venditore vede l'esito.":"Nessuna proposta in attesa.";
+    box.append(tt,st);
+    attesa.forEach(p=>box.appendChild(riga(p,true)));
+    const fatte=(state.proposte||[]).filter(p=>p.stato!=="in_attesa").slice(0,8);
+    if(fatte.length){
+      const hm=h("div",{style:{fontWeight:"800",fontSize:"13px",color:"#475569",margin:"16px 0 8px"}});hm.textContent="Ultime decise";
+      box.appendChild(hm); fatte.forEach(p=>box.appendChild(riga(p,false)));
+    }
+    box.appendChild(chiudi);
+  }
+  bg.appendChild(box); app.appendChild(bg);
+}
+
 // ── MAIN RENDER ──────────────────────────────────────────────────────────────
 function render() {
   try {
@@ -1366,6 +1493,7 @@ function render() {
   else if(state.view==="dettaglio"&&state.sel) body.appendChild(renderDettaglio());
   else body.appendChild(renderLista());
   app.appendChild(body);
+  renderProposte(app);
   // Modals
   // Voice transcript bubble (fixed bottom)
   if(state.voiceTranscript && state.view==="lista") {
