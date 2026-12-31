@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
 <title>Preconsegna Mezzi</title>
 <link rel="manifest" href="manifest.json"/>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <meta name="theme-color" content="#F59E0B"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-title" content="Preconsegna"/>
@@ -162,16 +163,33 @@ const secPct = items => items?.length?Math.round(items.filter(i=>i.status!=="pen
 const getCounts = cl => {const r={ok:0,nook:0,controllare:0,non_presente:0,pending:0};Object.values(cl).forEach(a=>a.forEach(i=>r[i.status]++));return r;};
 
 // ── DB ───────────────────────────────────────────────────────────────────────
+// Dal 31/12/2026 i dati si leggono e si scrivono solo con il login del gestionale (stesso accesso, stesso browser).
+const _sb = window.supabase.createClient(SB_URL, SB_KEY);
+const _URL0 = location.pathname+location.search; // indirizzo di arrivo (con l'eventuale ?targa=), per tornarci dopo il login
+function vaiLogin(){ location.replace("/gestionale-auto/login.html?next="+encodeURIComponent(_URL0)); }
+async function sbHdr(extra){
+  const r = await _sb.auth.getSession();
+  const t = r && r.data && r.data.session && r.data.session.access_token;
+  if(!t){ vaiLogin(); throw new Error("Accesso scaduto: rientra nel gestionale"); }
+  return Object.assign({}, SB_HDR, {"Authorization":"Bearer "+t}, extra||{});
+}
 async function dbRead() {
-  const r = await fetch(SB_URL+"/rest/v1/preconsegna?id=eq.1&select=data",{headers:SB_HDR});
+  const r = await fetch(SB_URL+"/rest/v1/preconsegna?id=eq.1&select=data",{headers:await sbHdr()});
+  if(r.status===401){ vaiLogin(); throw new Error("Accesso scaduto: rientra nel gestionale"); }
   if(!r.ok){const t=await r.text();throw new Error("SB "+r.status+": "+t.slice(0,80));}
   const rows = await r.json();
   if(!rows||rows.length===0) return {veicoli:[],archivio:[]};
-  return rows[0].data||{veicoli:[],archivio:[]};
+  const d = rows[0].data||{veicoli:[],archivio:[]};
+  delete d.pwds; // i vecchi PIN non servono più
+  return d;
 }
 async function dbWrite(data) {
-  const r = await fetch(SB_URL+"/rest/v1/preconsegna?id=eq.1",{method:"PATCH",headers:SB_HDR,body:JSON.stringify({data,updated_at:new Date().toISOString()})});
+  if(state.soloLettura) throw new Error("il tuo accesso è in sola lettura");
+  if(data && data.pwds) delete data.pwds;
+  const r = await fetch(SB_URL+"/rest/v1/preconsegna?id=eq.1&select=id",{method:"PATCH",headers:await sbHdr({"Prefer":"return=representation"}),body:JSON.stringify({data,updated_at:new Date().toISOString()})});
   if(!r.ok){const t=await r.text();throw new Error("SB "+r.status+": "+t.slice(0,80));}
+  const fatte = await r.json();
+  if(!fatte||fatte.length===0) throw new Error("modifica non salvata: il tuo accesso è in sola lettura");
 }
 
 // ── STATE ────────────────────────────────────────────────────────────────────
@@ -1034,7 +1052,7 @@ function renderTopbar() {
   const avWrap=h("div",{style:{display:"flex",alignItems:"center",gap:"6px",background:"#0f1621",border:"1px solid "+opCol(state.op)+"44",borderRadius:"9px",padding:"5px 10px"}});
   avWrap.appendChild(Avatar(state.op,20));
   const opName=h("span",{style:{color:opCol(state.op),fontWeight:"700",fontSize:"12px"}});opName.textContent=state.op;
-  const logout=h("button",{style:{background:"none",border:"none",color:"#334155",fontSize:"11px",padding:"0",marginLeft:"3px"},onClick:()=>{localStorage.removeItem("preconsegna_op");setState({op:null});}});logout.textContent="✕";
+  const logout=h("button",{style:{background:"none",border:"none",color:"#334155",fontSize:"11px",padding:"0",marginLeft:"3px"},onClick:()=>{location.href="/gestionale-auto/avvio.html";}});logout.textContent="✕";
   avWrap.append(opName,logout);
 
   // Archive btn
@@ -1341,7 +1359,7 @@ function render() {
   try {
   const app=document.getElementById("app");
   app.innerHTML="";
-  if(!state.op){app.appendChild(renderLogin());return;}
+  if(!state.op){const av=h("div",{style:{padding:"60px 20px",textAlign:"center",color:"#475569",fontSize:"15px"}});av.textContent=state.accessoMsg||"Accesso in corso…";app.appendChild(av);return;}
   app.appendChild(renderTopbar());
   const body=h("div",{class:"body"});
   if(state.view==="nuovo") body.appendChild(renderNuovoV());
@@ -1607,27 +1625,21 @@ function stopVoice() {
 
 // ── INIT ─────────────────────────────────────────────────────────────────────
 async function init() {
-  // Ripristina sessione salvata
-  const savedOp = localStorage.getItem('preconsegna_op');
-  const savedHash = localStorage.getItem('preconsegna_hash');
-  if (savedOp && COLLABORATORI.includes(savedOp)) {
-    state.op = savedOp; // login ottimistico, verificato dopo il caricamento
-  }
-  render();
-  await load();
-
-  // Verifica che il PIN salvato sia ancora valido
-  if (state.op && savedHash) {
-    try {
-      const db = await dbRead();
-      const pwds = db.pwds || {};
-      if (pwds[state.op] && pwds[state.op] !== savedHash) {
-        // PIN cambiato da un altro dispositivo → forza nuovo login
-        state.op = null;
-        localStorage.removeItem('preconsegna_op');
-        localStorage.removeItem('preconsegna_hash');
-      }
-    } catch(e) {}
+  // Chi sei lo dice il login del gestionale: niente più PIN (31/12/2026)
+  try{ localStorage.removeItem('preconsegna_op'); localStorage.removeItem('preconsegna_hash'); }catch(e){}
+  let acc = null;
+  try {
+    const r = await _sb.auth.getSession();
+    if(!(r && r.data && r.data.session)){ vaiLogin(); return; }
+    const m = await _sb.rpc('mio_accesso');
+    acc = m && m.data;
+  } catch(e) {}
+  if(acc && (acc.ruolo==='completo' || acc.ruolo==='venditore')){
+    state.op = acc.nome || 'Ufficio';
+    state.soloLettura = acc.ruolo==='venditore';
+    await load();
+  } else {
+    state.accessoMsg = "Questo accesso non può aprire la Preconsegna. Chiedi in ufficio.";
   }
 
   state.loaded=true;
@@ -1637,7 +1649,7 @@ async function init() {
     document.getElementById("app").classList.remove("hidden");
   } catch(e) {}
   render();
-  setInterval(()=>load(),30000);
+  if(state.op) setInterval(()=>load(),30000);
 }
 
 init();

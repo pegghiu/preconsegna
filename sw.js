@@ -1,4 +1,4 @@
-const CACHE = "preconsegna-v2";
+const CACHE = "preconsegna-v3";
 
 self.addEventListener("install", e => {
   self.skipWaiting();
