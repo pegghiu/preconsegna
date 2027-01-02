@@ -6,6 +6,7 @@
 <title>Preconsegna Mezzi</title>
 <link rel="manifest" href="manifest.json"/>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="/gestionale-auto/preconsegna-officina.js?v=20270102b"></script>
 <meta name="theme-color" content="#F59E0B"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-title" content="Preconsegna"/>
@@ -162,6 +163,34 @@ const calcPct = cl => {let t=0,d=0;Object.values(cl).forEach(a=>a.forEach(i=>{t+
 const secPct = items => items?.length?Math.round(items.filter(i=>i.status!=="pending").length/items.length*100):0;
 const getCounts = cl => {const r={ok:0,nook:0,controllare:0,non_presente:0,pending:0};Object.values(cl).forEach(a=>a.forEach(i=>r[i.status]++));return r;};
 
+// ── SCHEDE DELL'OFFICINA (02/01/2027) ────────────────────────────────────────
+// I lavori che i ragazzi hanno scritto nelle schede, anche aperte, contano come fatti. Si vede soltanto: nei dati salvati non cambia niente.
+let _off=null,_offT=0,_offMemo=new WeakMap();
+async function loadOfficina(){
+  if(typeof PreOff==="undefined"||(_off&&Date.now()-_offT<120000)) return;
+  try{ _off=await PreOff.leggi(_sb); _offT=Date.now(); _offMemo=new WeakMap(); }catch(e){ console.warn("schede officina:",e.message||e); }
+}
+function offV(v){ // { lavori, aperte, dentro, cl } del veicolo; cl = checklist da mostrare
+  let r=_offMemo.get(v); if(r) return r;
+  const o=_off?PreOff.veicolo(v.targa,_off):{lavori:[],aperte:[],dentro:false}, cl={};
+  Object.entries(v.checklist||{}).forEach(([k,l])=>{cl[k]=(l||[]).map(i=>{const e=offEsito(o,i);
+    return !e?i:e.esito==="fatto"?{...i,status:"ok",by:"Officina",note:i.note+" ("+PreOff.rif(e)+")"}:{...i,note:i.note+" (forse già fatto: guarda la "+PreOff.rif(e)+")"};});});
+  r={...o,cl}; _offMemo.set(v,r); return r;
+}
+function offEsito(o,i){ return o.lavori.length&&i.note&&["pending","nook","da_fare"].includes(i.status)?PreOff.voce(i.note,o.lavori):null; }
+const clV = v => offV(v).cl;
+function offBadge(v){
+  const o=offV(v),t=[]; if(o.dentro)t.push("🔧 In officina adesso"); o.aperte.forEach(s=>t.push("Scheda aperta "+s.numero));
+  return t.map(x=>{const b=h("span",{style:{background:"#fff7ed",border:"1px solid #fb923c",color:"#9a3412",borderRadius:"8px",padding:"3px 8px",fontSize:"11px",fontWeight:"800"}});b.textContent=x;return b;});
+}
+function offBox(v){
+  const o=offV(v); if(!o.lavori.length) return null;
+  const box=h("div",{style:{background:"#eff6ff",border:"1.5px solid #bfdbfe",borderRadius:"12px",padding:"12px 16px",marginBottom:"14px"}});
+  const t=h("div",{style:{color:"#1d4ed8",fontWeight:"800",fontSize:"13px",marginBottom:"6px"}});t.textContent="🔧 Scritto dai ragazzi nelle schede";box.appendChild(t);
+  o.lavori.forEach(l=>{const r=h("div",{style:{color:"#1e293b",fontSize:"13px",marginBottom:"4px"}});r.textContent=l.numero+" · "+isoToIt(l.data)+(l.chi?" · "+l.chi:"")+(l.aperta?" · scheda aperta":"")+": "+l.testo;box.appendChild(r);});
+  return box;
+}
+
 // ── DB ───────────────────────────────────────────────────────────────────────
 // Dal 31/12/2026 i dati si leggono e si scrivono solo con il login del gestionale (stesso accesso, stesso browser).
 const _sb = window.supabase.createClient(SB_URL, SB_KEY);
@@ -211,7 +240,7 @@ async function load(manual=false) {
   if(manual) setState({syncing:true});
   try {
     const db = await dbRead();
-    await loadProposte();
+    await Promise.all([loadProposte(),loadOfficina()]);
     Object.assign(state, {
       veicoli: db.veicoli||[],
       archivio: db.archivio||[],
@@ -547,7 +576,8 @@ function renderNuovoV() {
 }
 
 // ── CARD ──────────────────────────────────────────────────────────────────────
-function renderCard(v, onOpen, onDelete, onArchivia) {
+function renderCard(v0, onOpen, onDelete, onArchivia) {
+  const v={...v0,checklist:clV(v0)}; // con i lavori già fatti in officina
   const pct=calcPct(v.checklist);
   const rc=pct===100?"#16a34a":pct>60?"#d97706":"#dc2626";
   const counts=getCounts(v.checklist);
@@ -588,6 +618,7 @@ function renderCard(v, onOpen, onDelete, onArchivia) {
   const topRow=h("div",{style:{display:"flex",alignItems:"center",gap:"8px",marginBottom:"10px",flexWrap:"wrap"}});
   topRow.appendChild(PosBadge(v.posizione));
   const sb=ScadBadge(v.scadenza,v.alertDays,true);if(sb)topRow.appendChild(sb);
+  offBadge(v0).forEach(b=>topRow.appendChild(b));
   card.appendChild(topRow);
 
   const infoRow=h("div",{style:{display:"flex",alignItems:"center",gap:"10px",marginBottom:"10px"}});
@@ -716,7 +747,7 @@ function renderDettaglio() {
   const v=state.veicoli.find(x=>x.id===state.sel?.id)||state.archivio.find(x=>x.id===state.sel?.id)||state.sel;
   if(!v)return h("div");
   const isArchived=!state.veicoli.find(x=>x.id===v.id);
-  const pct=calcPct(v.checklist);
+  const pct=calcPct(clV(v));
   const rc=pct===100?"#16a34a":pct>60?"#d97706":"#dc2626";
   let activeSec="lavorazioni";
   let showLog=false;
@@ -781,12 +812,14 @@ function renderDettaglio() {
     hdr.append(backBtn,hinfo,avRow,logBtn,ringH);wrap.appendChild(hdr);
 
     // Counts
-    const cts=getCounts(vv.checklist);
+    const cts=getCounts(clV(vv));
     const ctsRow=h("div",{style:{display:"flex",gap:"6px",marginBottom:"12px",flexWrap:"wrap"}});
     [{k:"ok",l:"✅ OK: "+cts.ok},{k:"nook",l:"❌ NON OK: "+cts.nook},{k:"controllare",l:"⚠️ CONTR.: "+cts.controllare},{k:"non_presente",l:"🚫 N.P.: "+cts.non_presente},{k:"pending",l:"— Da fare: "+cts.pending}].forEach(({k,l})=>{
       const b=h("div",{style:{background:SCOLORS[k].bg,border:"1px solid "+SCOLORS[k].border,color:SCOLORS[k].text,borderRadius:"7px",padding:"4px 9px",fontSize:"11px",fontFamily:"monospace"}});b.textContent=l;ctsRow.appendChild(b);
     });
     wrap.appendChild(ctsRow);
+
+    const ob=offBox(vv);if(ob)wrap.appendChild(ob);
 
     // Log panel
     if(showLog){
@@ -806,8 +839,8 @@ function renderDettaglio() {
     // Tabs
     const tabs=h("div",{class:"tabs"});
     SECTIONS.forEach(s=>{
-      const p=secPct(vv.checklist[s.id]);
-      const bad=(vv.checklist[s.id]||[]).filter(i=>i.status==="nook"||i.status==="controllare").length;
+      const p=secPct(clV(vv)[s.id]);
+      const bad=(clV(vv)[s.id]||[]).filter(i=>i.status==="nook"||i.status==="controllare").length;
       const tb=h("button",{class:"tab"+(activeSec===s.id?" active":""),style:activeSec===s.id?{background:s.color,borderColor:s.color}:{},onClick:()=>{activeSec=s.id;rebuild();}});
       tb.textContent=s.icon+" "+s.label+" ("+p+"%)";
       if(activeSec===s.id)tb.style.color="#000";
@@ -846,6 +879,8 @@ function renderDettaglio() {
         const noteColor=item.status==="nook"?"#dc2626":item.status==="controllare"?"#d97706":item.status==="ok"?"#15803d":"#64748b";
         const nt=h("span",{style:{color:noteColor,fontSize:"10px",maxWidth:"130px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",fontStyle:"italic",cursor:"help"},title:item.note});nt.textContent='"'+item.note+'"';row.appendChild(nt);
       }
+      const eo=offEsito(offV(vv),item);
+      if(eo){const b=h("span",{style:{background:eo.esito==="fatto"?"#dcfce7":"#fef9c3",color:eo.esito==="fatto"?"#166534":"#854d0e",borderRadius:"6px",padding:"2px 7px",fontSize:"10px",fontWeight:"700"}});b.textContent=(eo.esito==="fatto"?"🔧 Fatto: ":"Forse già fatto: ")+PreOff.rif(eo);row.appendChild(b);}
       // Note button
       const noteBtn=h("button",{style:{background:"none",border:"none",color:item.note?"#fbbf24":"#334155",fontSize:"14px",padding:"0 2px"},onClick:()=>{
         const nt=prompt("Nota per: "+item.label+(item.note?"\n\nNota attuale: "+item.note:""),item.note||"");
@@ -997,8 +1032,8 @@ function renderLista() {
         const pb=b.posizione==="pronto_vendita"?0:1;
         if(pa!==pb)return pa-pb;
         // Poi per urgenza: nook e scadenze prima
-        const ua=getCounts(a.checklist).nook>0||alertLv(getDays(a.scadenza),a.alertDays||3)==="scaduto"?0:1;
-        const ub=getCounts(b.checklist).nook>0||alertLv(getDays(b.scadenza),b.alertDays||3)==="scaduto"?0:1;
+        const ua=getCounts(clV(a)).nook>0||alertLv(getDays(a.scadenza),a.alertDays||3)==="scaduto"?0:1;
+        const ub=getCounts(clV(b)).nook>0||alertLv(getDays(b.scadenza),b.alertDays||3)==="scaduto"?0:1;
         return ua-ub;
       });
 
@@ -1045,7 +1080,7 @@ function renderTopbar() {
   const statsWrap=h("div",{style:{display:"flex",gap:"10px",alignItems:"center"}});
   if(state.veicoli.length>0){
     const nv=h("div",{style:{textAlign:"center"}});const nvn=h("div",{style:{color:"#F59E0B",fontFamily:"monospace",fontSize:"15px",fontWeight:"800"}});nvn.textContent=state.veicoli.length;const nvl=h("div",{style:{color:"#475569",fontSize:"9px"}});nvl.textContent="Veicoli";nv.append(nvn,nvl);statsWrap.appendChild(nv);
-    const totOk=state.veicoli.filter(v=>calcPct(v.checklist)===100).length;
+    const totOk=state.veicoli.filter(v=>calcPct(clV(v))===100).length;
     const ok=h("div",{style:{textAlign:"center"}});const okn=h("div",{style:{color:"#4ade80",fontFamily:"monospace",fontSize:"15px",fontWeight:"800"}});okn.textContent=totOk;const okl=h("div",{style:{color:"#475569",fontSize:"9px"}});okl.textContent="Pronti";ok.append(okn,okl);statsWrap.appendChild(ok);
   }
 
@@ -1060,7 +1095,7 @@ function renderTopbar() {
   // Count total pending+nook+controllare across all vehicles
   const totDaFare = (state.veicoli||[]).reduce((tot,v)=>{
     if(!v.checklist) return tot;
-    return tot + Object.values(v.checklist).reduce((a,items)=>a+items.filter(i=>i.status==="nook"||i.status==="controllare"||i.status==="pending").length,0);
+    return tot + Object.values(clV(v)).reduce((a,items)=>a+items.filter(i=>i.status==="nook"||i.status==="controllare"||i.status==="pending").length,0);
   },0);
   const lavoriBtn=h("button",{style:{background:"#1e2533",color:"#38bdf8",border:"1px solid #0e4d6d",borderRadius:"8px",padding:"8px 11px",fontSize:"13px",position:"relative"},title:"Lista lavori da completare",onClick:()=>setState({showLavori:true})});
   lavoriBtn.textContent="📋";
@@ -1206,6 +1241,7 @@ function renderLavoriModal() {
       if(filterSec!=="tutti" && s.id!==filterSec) return;
       state.veicoli.forEach(v=>{
         const items=(v.checklist[s.id]||[]).filter(i=>{
+          if((offEsito(offV(v),i)||{}).esito==="fatto") return false; // già fatto in officina
           if(filterStatus==="active") return i.status==="nook"||i.status==="controllare";
           return i.status!=="ok"&&i.status!=="non_presente";
         });
@@ -1576,8 +1612,8 @@ function findChecklistItem(transcript, v) {
 }
 
 function getVeicoloStatus(v) {
-  const c = getCounts(v.checklist);
-  const pct = calcPct(v.checklist);
+  const c = getCounts(clV(v));
+  const pct = calcPct(clV(v));
   const pos = POSIZIONI.find(p => p.id === v.posizione)||POSIZIONI[0];
   let msg = `${v.veicolo}, targa ${v.targa.split("").join(" ")}: preparazione al ${pct}%. `;
   msg += `Posizione: ${pos.label}. `;
@@ -1626,11 +1662,11 @@ function parseCommand(transcript) {
     if(isQuery && !transcript.match(/\b[A-Z]{2}/)) {
       // General query about all vehicles
       const c = state.veicoli.length;
-      const pronti = state.veicoli.filter(v => calcPct(v.checklist)===100).length;
-      const nookTot = state.veicoli.reduce((a,v)=>a+getCounts(v.checklist).nook,0);
+      const pronti = state.veicoli.filter(v => calcPct(clV(v))===100).length;
+      const nookTot = state.veicoli.reduce((a,v)=>a+getCounts(clV(v)).nook,0);
       let msg = `Hai ${c} veicoli in lista. ${pronti} pronti. `;
       if(nookTot > 0) msg += `${nookTot} voci non OK totali. `;
-      const names = state.veicoli.map(v=>`${v.veicolo} al ${calcPct(v.checklist)}%`).join(", ");
+      const names = state.veicoli.map(v=>`${v.veicolo} al ${calcPct(clV(v))}%`).join(", ");
       msg += names + ".";
       return { action:"speak", text:msg };
     }
